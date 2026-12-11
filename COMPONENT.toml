@@ -1,0 +1,17 @@
+[component]
+name = "SigmaOS-touch"
+tier = 2
+stability = "stable"
+language = "rust"
+license = "GPL-3.0-or-later"
+description = "touch(1)-compatible filesystem operation"
+upstream = []
+
+[contract]
+provides = ["touch"]
+depends_on = []
+
+[maturity]
+status = "Implemented"
+test_evidence = "touch integration tests green"
+next_milestone = "Maintained"
