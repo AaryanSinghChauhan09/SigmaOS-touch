@@ -1,6 +1,6 @@
 ---
 name: sigmaos-touch-maintenance
-description: Maintain SigmaOS-touch (system): touch(1)-compatible filesystem operation
+description: "Maintain SigmaOS-touch (system): touch(1)-compatible filesystem operation"
 ---
 
 # SigmaOS-touch Maintenance & Parity Skill
