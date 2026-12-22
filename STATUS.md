@@ -15,7 +15,7 @@
 
 ## Contract
 
-- Provides:  touch
+- Provides:  `touch`
 - Depends on:  
 - Interconnect hook: `tools-sigmaos.sh`
 
