@@ -3918,8 +3918,14 @@ pub fn stat_times(file: &[u8], no_dereference: bool) -> Result<[Ts; 2], i32> {
     ])
 }
 
+/// Serializes touch_file calls: fd_reopen dup2()s onto the process-global
+/// stdin fd and touch.c semantics close it afterwards, so concurrent
+/// in-process callers would corrupt each other's fd table.
+static TOUCH_FD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// touch(1) per-file operation.
 pub fn touch_file(state: &mut TouchState, file: &[u8], prog: &[u8]) -> bool {
+    let _fd_guard = TOUCH_FD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut fd: i32 = -1;
     let mut open_errno: i32 = 0;
     let file_is_dash = file == b"-";
