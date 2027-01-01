@@ -826,6 +826,7 @@ enum Word {
     Month(i64),
     Wday(i64),
     Zone(i64, bool), // tZONE secs / tDAYZONE (adds 3600)
+    LocalZone(i32),  // tLOCAL_ZONE — value is tm_isdst (-1/0/1)
     Dst,
     Unit(UnitKind, i64),
     Ordinal(i64),
@@ -896,12 +897,19 @@ fn month_and_day_word(w: &[u8]) -> Option<Word> {
     None
 }
 
-/// universal_time_zone_table + time_zone_table merged.
-fn zone_word(w: &[u8]) -> Option<Word> {
+/// universal_time_zone_table — checked before local zones.
+fn universal_zone_word(w: &[u8]) -> Option<Word> {
+    match w {
+        b"GMT" | b"UT" | b"UTC" => Some(Word::Zone(0, false)),
+        _ => None,
+    }
+}
+
+/// Fixed-offset zone tables (tZONE / tDAYZONE entries of
+/// time_zone_table).  Local-zone names are checked between the
+/// universal and this table, like gnulib's lookup_zone.
+fn fixed_zone_word(w: &[u8]) -> Option<Word> {
     const ZONES: &[(&[u8], i64, bool)] = &[
-        (b"GMT", 0, false),
-        (b"UT", 0, false),
-        (b"UTC", 0, false),
         (b"WET", 0, false),
         (b"WEST", 0, true),
         (b"BST", 0, true),
@@ -1035,8 +1043,22 @@ fn military_word(w: &[u8]) -> Option<Tk> {
     }
 }
 
+/// lookup_zone port: universal table, then local-zone table, then
+/// the fixed time_zone_table.
+fn lookup_zone(w: &[u8], lz: &[Option<(Vec<u8>, i32)>; 2]) -> Option<Word> {
+    if let Some(z) = universal_zone_word(w) {
+        return Some(z);
+    }
+    for e in lz.iter().flatten() {
+        if e.0 == w {
+            return Some(Word::LocalZone(e.1));
+        }
+    }
+    fixed_zone_word(w)
+}
+
 /// lookup_word port.
-fn lookup_word(raw: &[u8]) -> Option<Tk> {
+fn lookup_word(raw: &[u8], lz: &[Option<(Vec<u8>, i32)>; 2]) -> Option<Tk> {
     let mut up = [0u8; 64];
     if raw.is_empty() || raw.len() > up.len() {
         return None;
@@ -1054,7 +1076,7 @@ fn lookup_word(raw: &[u8]) -> Option<Tk> {
     if let Some(m) = month_and_day_word(w) {
         return Some(Tk::Word(m));
     }
-    if let Some(z) = zone_word(w) {
+    if let Some(z) = lookup_zone(w, lz) {
         return Some(Tk::Word(z));
     }
     if w == b"DST" {
@@ -1071,7 +1093,7 @@ fn lookup_word(raw: &[u8]) -> Option<Tk> {
     }
     if w.contains(&b'.') {
         let stripped: Vec<u8> = w.iter().copied().filter(|&c| c != b'.').collect();
-        if let Some(z) = zone_word(&stripped) {
+        if let Some(z) = lookup_zone(&stripped, lz) {
             return Some(Tk::Word(z));
         }
     }
@@ -1082,12 +1104,25 @@ fn is_space(c: u8) -> bool {
     matches!(c, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
 }
 
+/// Result of lexing: tokens with the input offset just past each,
+/// plus an optional lexer failure (a '?' token in the grammar —
+/// unknown word or numeric overflow).  `fail.0` is the input offset
+/// where parsing stopped (pc.input), `fail.1` the uppercased word
+/// for the "unknown word" diagnostic when applicable.
+struct Lexed {
+    toks: Vec<Tk>,
+    ends: Vec<usize>,
+    fail: Option<(usize, Option<Vec<u8>>)>,
+}
+
 /// yylex port.
-fn lex(s: &[u8]) -> Option<Vec<Tk>> {
+fn lex(s: &[u8], lz: &[Option<(Vec<u8>, i32)>; 2]) -> Lexed {
     let mut toks = Vec::new();
+    let mut ends = Vec::new();
+    let mut fail = None;
     let mut i = 0usize;
     let n = s.len();
-    while i < n {
+    'lex: while i < n {
         let c = s[i];
         if is_space(c) {
             i += 1;
@@ -1110,13 +1145,36 @@ fn lex(s: &[u8]) -> Option<Vec<Tk>> {
                 }
             }
             let num_start = p;
+            // gnulib accumulates the sign during the digit loop, so
+            // value is pre-signed (INT64_MIN literal parses).
             let mut val: i64 = 0;
+            let mut overflow = false;
             while p < n && s[p].is_ascii_digit() {
-                val = val
-                    .saturating_mul(10)
-                    .saturating_add(i64::from(s[p] - b'0'));
+                let d = i64::from(s[p] - b'0');
+                let step = val.checked_mul(10).and_then(|v| {
+                    if sign < 0 {
+                        v.checked_sub(d)
+                    } else {
+                        v.checked_add(d)
+                    }
+                });
+                match step {
+                    Some(v) => val = v,
+                    None => {
+                        overflow = true;
+                        break;
+                    }
+                }
                 p += 1;
             }
+            if overflow {
+                // '?' token: pc.input stays at the first digit.
+                fail = Some((num_start, None));
+                break 'lex;
+            }
+            // digits counts only the digits themselves: pc->input
+            // sits on the first digit (sign and spaces excluded),
+            // like textint.digits = p - pc->input.
             let digits = p - num_start;
             if p < n && (s[p] == b'.' || s[p] == b',') && p + 1 < n && s[p + 1].is_ascii_digit() {
                 p += 1;
@@ -1145,9 +1203,13 @@ fn lex(s: &[u8]) -> Option<Vec<Tk>> {
                     p += 1;
                 }
                 let (sec_v, ns_v) = if sign < 0 && ns != 0 {
-                    (-val.saturating_sub(1), BILLION - ns)
-                } else if sign < 0 {
-                    (-val, 0)
+                    match val.checked_sub(1) {
+                        Some(v) => (v, BILLION - ns),
+                        None => {
+                            fail = Some((num_start, None));
+                            break 'lex;
+                        }
+                    }
                 } else {
                     (val, ns)
                 };
@@ -1158,14 +1220,14 @@ fn lex(s: &[u8]) -> Option<Vec<Tk>> {
                     nsec: ns_v,
                 });
             } else {
-                let v = if sign < 0 { -val } else { val };
                 toks.push(Tk::Num {
                     signed: sign != 0,
                     neg: sign < 0,
-                    val: v,
+                    val,
                     digits,
                 });
             }
+            ends.push(p);
             i = p;
             continue;
         }
@@ -1174,39 +1236,81 @@ fn lex(s: &[u8]) -> Option<Vec<Tk>> {
             while i < n && (s[i].is_ascii_alphabetic() || s[i] == b'.') {
                 i += 1;
             }
-            toks.push(lookup_word(&s[start..i])?);
-            continue;
-        }
-        if c == b'(' {
-            let mut depth = 0i32;
-            loop {
-                if i >= n {
-                    return None;
+            // gnulib's lexer buffer holds at most 19 chars + NUL.
+            let word_end = i.min(start + 19);
+            let word = &s[start..word_end];
+            match lookup_word(word, lz) {
+                Some(t) => {
+                    toks.push(t);
+                    ends.push(i);
                 }
-                let ch = s[i];
-                i += 1;
-                if ch == b'(' {
-                    depth += 1;
-                } else if ch == b')' {
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
-                    }
+                None => {
+                    // lookup_word leaves buff uppercased with all '.'
+                    // stripped when it returns NULL.
+                    let mut up: Vec<u8> = word
+                        .iter()
+                        .copied()
+                        .map(|b| b.to_ascii_uppercase())
+                        .filter(|&b| b != b'.')
+                        .collect();
+                    up.shrink_to_fit();
+                    fail = Some((i, Some(up)));
+                    break 'lex;
                 }
             }
             continue;
         }
         i += 1;
         match c {
-            b'@' => toks.push(Tk::At),
-            b':' => toks.push(Tk::Colon),
-            b'/' => toks.push(Tk::Slash),
-            b',' => toks.push(Tk::Comma),
-            _ => toks.push(Tk::Other(c)),
+            b'@' => {
+                toks.push(Tk::At);
+                ends.push(i);
+            }
+            b':' => {
+                toks.push(Tk::Colon);
+                ends.push(i);
+            }
+            b'/' => {
+                toks.push(Tk::Slash);
+                ends.push(i);
+            }
+            b',' => {
+                toks.push(Tk::Comma);
+                ends.push(i);
+            }
+            b'(' => {
+                // The '(' was already consumed; the C loop counts it,
+                // so depth starts at 1.
+                let mut depth = 1i32;
+                let mut closed = false;
+                while i < n {
+                    let ch = s[i];
+                    i += 1;
+                    if ch == b'(' {
+                        depth += 1;
+                    } else if ch == b')' {
+                        depth -= 1;
+                        if depth == 0 {
+                            closed = true;
+                            break;
+                        }
+                    }
+                }
+                if !closed {
+                    // Unterminated '(' — yylex returns EOF(0) here,
+                    // i.e. normal end of input (not a '?' failure).
+                    break 'lex;
+                }
+            }
+            _ => {
+                toks.push(Tk::Other(c));
+                ends.push(i);
+            }
         }
     }
     toks.push(Tk::End);
-    Some(toks)
+    ends.push(n);
+    Lexed { toks, ends, fail }
 }
 
 // ------------------------------------------------------------------
@@ -1247,12 +1351,324 @@ struct Pc {
     rel: Rel,
     timespec_seen: bool,
     timespec: Ts,
+    year_seen: bool,
+    local_zones_seen: u32,
+    local_isdst: i32,
+    dsts_seen: u32,
+    // Local time zone abbreviations probed from the effective TZ
+    // (up to two entries: standard and daylight).  Empty name = absent.
+    lz: [Option<(Vec<u8>, i32)>; 2],
+    // --debug transcript (bytes exactly as gnulib writes to stderr,
+    // including the hardcoded "date: " herald).
+    debug: bool,
+    dbg: Vec<u8>,
+    debug_dates_seen: bool,
+    debug_days_seen: bool,
+    debug_times_seen: bool,
+    debug_local_zones_seen: bool,
+    debug_zones_seen: bool,
+    debug_year_seen: bool,
+    debug_ordinal_day_seen: bool,
+}
+
+/// Which grammar item production matched — drives the --debug
+/// "parsed X part:" line, mirroring the item: action labels.
+#[derive(Clone, Copy, PartialEq)]
+enum ItemKind {
+    Datetime,
+    Time,
+    LocalZone,
+    J,
+    Zone,
+    Date,
+    Day,
+    Relative,
+    Number,
+    Hybrid,
+}
+
+// ------------------------------------------------------------------
+// --debug transcript helpers (parse-datetime.y dbg_* ports).  Every
+// logical line gets exactly one hardcoded "date: " herald.
+// ------------------------------------------------------------------
+
+fn dbg_line(pc: &mut Pc, content: &[u8]) {
+    if !pc.debug {
+        return;
+    }
+    pc.dbg.extend_from_slice(b"date: ");
+    pc.dbg.extend_from_slice(content);
+}
+
+fn dbg_fstr(pc: &mut Pc, s: &str) {
+    dbg_line(pc, s.as_bytes());
+}
+
+/// str_days port: ordinal prefix + weekday name.
+fn str_days(pc: &Pc) -> Vec<u8> {
+    const ORDINALS: [&[u8]; 14] = [
+        b"last",
+        b"this",
+        b"next/first",
+        b"(SECOND)",
+        b"third",
+        b"fourth",
+        b"fifth",
+        b"sixth",
+        b"seventh",
+        b"eight",
+        b"ninth",
+        b"tenth",
+        b"eleventh",
+        b"twelfth",
+    ];
+    const DAYS: [&[u8]; 7] = [b"Sun", b"Mon", b"Tue", b"Wed", b"Thu", b"Fri", b"Sat"];
+    let mut buf = Vec::new();
+    if pc.debug_ordinal_day_seen {
+        if (-1..=12).contains(&pc.day_ordinal) {
+            buf.extend_from_slice(ORDINALS[(pc.day_ordinal + 1) as usize]);
+        } else {
+            buf.extend_from_slice(format!("{}", pc.day_ordinal).as_bytes());
+        }
+    }
+    if (0..=6).contains(&pc.day_number) {
+        if !buf.is_empty() {
+            buf.push(b' ');
+        }
+        buf.extend_from_slice(DAYS[pc.day_number as usize]);
+    }
+    buf
+}
+
+/// time_zone_str port: +HH[:MM[:SS]] / -HH[:MM[:SS]].
+fn time_zone_str(tz: i64) -> Vec<u8> {
+    let sign = if tz < 0 { b'-' } else { b'+' };
+    let hour = (tz / 3600).abs();
+    let off = (tz % 3600).abs();
+    let mut s = format!("{}{:02}", sign as char, hour).into_bytes();
+    if off != 0 {
+        let mm = off / 60;
+        let ss = off % 60;
+        s.extend_from_slice(format!(":{:02}", mm).as_bytes());
+        if ss != 0 {
+            s.extend_from_slice(format!(":{:02}", ss).as_bytes());
+        }
+    }
+    s
+}
+
+/// tm_year_str port: year-minus-1900 rendered without overflow.
+fn tm_year_str(tm_year: i32) -> Vec<u8> {
+    let a = (tm_year / 100 + 19).abs();
+    let b = (tm_year % 100).abs();
+    if tm_year >= -1900 {
+        format!("{:02}{:02}", a, b).into_bytes()
+    } else {
+        format!("-{:02}{:02}", a, b).into_bytes()
+    }
+}
+
+/// strftime(3) into bytes for the fixed debug formats.
+fn strftime_bytes(fmt: &[u8], tm: &libc::tm) -> Vec<u8> {
+    let mut buf = [0u8; 256];
+    // SAFETY: buf is writable; fmt is NUL-terminated; tm valid.
+    let n = unsafe {
+        libc::strftime(
+            buf.as_mut_ptr() as *mut libc::c_char,
+            buf.len(),
+            fmt.as_ptr() as *const libc::c_char,
+            tm,
+        )
+    };
+    if n == 0 {
+        Vec::new()
+    } else {
+        buf[..n].to_vec()
+    }
+}
+
+/// debug_strftime port: "%02d:%02d:%02d".
+fn debug_strftime(h: i64, m: i64, s: i64) -> Vec<u8> {
+    format!("{:02}:{:02}:{:02}", h, m, s).into_bytes()
+}
+
+/// debug_strfdate port: "(Y-M-D) YYYY-MM-DD" (year via tm_year_str).
+fn debug_strfdate(tm_year: i32, mon: i32, mday: i32) -> Vec<u8> {
+    let mut v = b"(Y-M-D) ".to_vec();
+    v.extend_from_slice(&tm_year_str(tm_year));
+    v.extend_from_slice(format!("-{:02}-{:02}", mon + 1, mday).as_bytes());
+    v
+}
+
+/// debug_strfdatetime port: "(Y-M-D) YYYY-MM-DD HH:MM:SS" via
+/// strftime(3), plus " TZ=±HH:MM[:SS]" when pc.zones_seen.
+fn debug_strfdatetime(pc: Option<&Pc>, tm: &libc::tm) -> Vec<u8> {
+    let mut v = strftime_bytes(b"(Y-M-D) %Y-%m-%d %H:%M:%S\0", tm);
+    if let Some(pc) = pc {
+        if pc.zones_seen != 0 {
+            v.extend_from_slice(b" TZ=");
+            v.extend_from_slice(&time_zone_str(pc.time_zone));
+        }
+    }
+    v
+}
+
+/// debug_print_current_time port.
+fn debug_print_current_time(pc: &mut Pc, item: &str) {
+    if !pc.debug {
+        return;
+    }
+    let mut line = format!("parsed {} part: ", item).into_bytes();
+    let mut space = false;
+
+    if pc.dates_seen != 0 && !pc.debug_dates_seen {
+        line.extend_from_slice(
+            format!("(Y-M-D) {:04}-{:02}-{:02}", pc.year_val, pc.month, pc.day).as_bytes(),
+        );
+        pc.debug_dates_seen = true;
+        space = true;
+    }
+    if pc.year_seen != pc.debug_year_seen {
+        if space {
+            line.push(b' ');
+        }
+        line.extend_from_slice(format!("year: {:04}", pc.year_val).as_bytes());
+        pc.debug_year_seen = pc.year_seen;
+        space = true;
+    }
+    if pc.times_seen != 0 && !pc.debug_times_seen {
+        if space {
+            line.push(b' ');
+        }
+        line.extend_from_slice(
+            format!("{:02}:{:02}:{:02}", pc.hour, pc.minutes, pc.sec).as_bytes(),
+        );
+        if pc.nsec != 0 {
+            line.extend_from_slice(format!(".{:09}", pc.nsec).as_bytes());
+        }
+        if pc.meridian == MERPM {
+            line.extend_from_slice(b"pm");
+        }
+        pc.debug_times_seen = true;
+        space = true;
+    }
+    if pc.days_seen != 0 && !pc.debug_days_seen {
+        if space {
+            line.push(b' ');
+        }
+        line.extend_from_slice(
+            format!(
+                "{} (day ordinal={} number={})",
+                String::from_utf8_lossy(&str_days(pc)),
+                pc.day_ordinal,
+                pc.day_number
+            )
+            .as_bytes(),
+        );
+        pc.debug_days_seen = true;
+        space = true;
+    }
+    if pc.local_zones_seen != 0 && !pc.debug_local_zones_seen {
+        if space {
+            line.push(b' ');
+        }
+        line.extend_from_slice(
+            format!(
+                "isdst={}{}",
+                pc.local_isdst,
+                if pc.dsts_seen != 0 { " DST" } else { "" }
+            )
+            .as_bytes(),
+        );
+        pc.debug_local_zones_seen = true;
+        space = true;
+    }
+    if pc.zones_seen != 0 && !pc.debug_zones_seen {
+        if space {
+            line.push(b' ');
+        }
+        line.extend_from_slice(b"UTC");
+        line.extend_from_slice(&time_zone_str(pc.time_zone));
+        pc.debug_zones_seen = true;
+        space = true;
+    }
+    if pc.timespec_seen {
+        if space {
+            line.push(b' ');
+        }
+        line.extend_from_slice(format!("number of seconds: {}", pc.timespec.sec).as_bytes());
+    }
+    line.push(b'\n');
+    dbg_line(pc, &line);
+}
+
+/// print_rel_part port.
+fn print_rel_part(line: &mut Vec<u8>, space: &mut bool, val: i64, name: &str) {
+    if val == 0 {
+        return;
+    }
+    if *space {
+        line.push(b' ');
+    }
+    line.extend_from_slice(format!("{:+} {}", val, name).as_bytes());
+    *space = true;
+}
+
+/// debug_print_relative_time port.
+fn debug_print_relative_time(pc: &mut Pc, item: &str) {
+    if !pc.debug {
+        return;
+    }
+    let mut line = format!("parsed {} part: ", item).into_bytes();
+    let r = pc.rel;
+    if r.year == 0
+        && r.month == 0
+        && r.day == 0
+        && r.hour == 0
+        && r.minutes == 0
+        && r.seconds == 0
+        && r.ns == 0
+    {
+        line.extend_from_slice(b"today/this/now\n");
+        dbg_line(pc, &line);
+        return;
+    }
+    let mut space = false;
+    print_rel_part(&mut line, &mut space, r.year, "year(s)");
+    print_rel_part(&mut line, &mut space, r.month, "month(s)");
+    print_rel_part(&mut line, &mut space, r.day, "day(s)");
+    print_rel_part(&mut line, &mut space, r.hour, "hour(s)");
+    print_rel_part(&mut line, &mut space, r.minutes, "minutes");
+    print_rel_part(&mut line, &mut space, r.seconds, "seconds");
+    print_rel_part(&mut line, &mut space, r.ns, "nanoseconds");
+    line.push(b'\n');
+    dbg_line(pc, &line);
 }
 
 struct Parser<'a> {
     toks: &'a [Tk],
     pos: usize,
     pc: Pc,
+    /// parse_items consumed every token (reached End).
+    completed: bool,
+    /// Debug-buffer offset where the last item's block starts.
+    last_mark: usize,
+    /// Whether the last item's tail reduction consulted lookahead.
+    last_defer: bool,
+    /// How the failing item attempt ended: a plain syntax error
+    /// (lookahead had no action — pc->input past the lookahead), an
+    /// action YYABORT after a default-reduction chain (pc->input
+    /// past the last shifted token), or an action YYABORT where a
+    /// non-default reduction had already fetched lookahead
+    /// (pc->input past that lookahead).
+    fail_kind: FailKind,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum FailKind {
+    None,
+    AbortNoFetch,
+    AbortFetch,
 }
 
 impl<'a> Parser<'a> {
@@ -1287,6 +1703,18 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// checked_* wrapper for YYABORT-equivalent failures: records
+    /// how the C parser's pc->input should be computed on parse_fail.
+    fn ck_k<T>(&mut self, r: Option<T>, k: FailKind) -> Option<T> {
+        match r {
+            Some(v) => Some(v),
+            None => {
+                self.fail_kind = k;
+                None
+            }
+        }
+    }
+
     // ---- grammar productions ----
 
     /// seconds := signed_seconds | unsigned_seconds
@@ -1318,6 +1746,15 @@ impl<'a> Parser<'a> {
             _ => return None,
         };
         self.bump();
+        // An explicit ':mm' means o_colon_minutes reduced via the
+        // ':' tUNUMBER production — a default-reduction chain to the
+        // time_zone_hhmm action, so no lookahead is fetched on abort.
+        // The empty o_colon_minutes case fetched lookahead to decide.
+        let kind = if matches!(self.peek(), Tk::Colon) {
+            FailKind::AbortNoFetch
+        } else {
+            FailKind::AbortFetch
+        };
         let mut mm: i64 = -1;
         if self.eat(Tk::Colon) {
             match self.peek() {
@@ -1332,19 +1769,20 @@ impl<'a> Parser<'a> {
         }
         let mut sv = s.val;
         if (s.digits as i64) <= 2 && mm < 0 {
-            sv = sv.checked_mul(100)?;
+            sv = self.ck_k(sv.checked_mul(100), kind)?;
         }
         let n_minutes = if mm < 0 {
             sv / 100 * 60 + sv % 100
         } else {
-            let base = sv.checked_mul(60)?;
+            let base = self.ck_k(sv.checked_mul(60), kind)?;
             if s.neg {
-                base.checked_sub(mm)?
+                self.ck_k(base.checked_sub(mm), kind)?
             } else {
-                base.checked_add(mm)?
+                self.ck_k(base.checked_add(mm), kind)?
             }
         };
         if !(-24 * 60..=24 * 60).contains(&n_minutes) {
+            self.fail_kind = kind;
             return None;
         }
         Some(n_minutes * 60)
@@ -1421,11 +1859,14 @@ impl<'a> Parser<'a> {
     }
 
     /// time item — meridian forms or iso_8601_time.
-    fn time_item(&mut self) -> Option<()> {
-        // Lookahead for meridian-terminated forms.
+    /// Returns defer=true when the item's tail reduction consults
+    /// lookahead (iso_8601_time's optional zone_offset), which in
+    /// the C parser lets a pending '?' lex diagnostic print first.
+    fn time_item(&mut self) -> Option<bool> {
+        // Lookahead for meridian-terminated forms (absolute indices).
         let mut j = self.pos;
         let mut meridian_form = false;
-        if let Tk::Num { signed: false, .. } = self.at(j) {
+        if matches!(self.toks.get(j), Some(Tk::Num { signed: false, .. })) {
             j += 1;
             match self.toks.get(j).copied().unwrap_or(Tk::End) {
                 Tk::Word(Word::Meridian(_)) => meridian_form = true,
@@ -1509,11 +1950,11 @@ impl<'a> Parser<'a> {
                 _ => return None,
             }
             self.pc.times_seen += 1;
-            return Some(());
+            return Some(false);
         }
         self.iso_8601_time()?;
         self.pc.times_seen += 1;
-        Some(())
+        Some(true)
     }
 
     /// iso_8601_date := tUNUMBER tSNUMBER tSNUMBER.
@@ -1554,8 +1995,8 @@ impl<'a> Parser<'a> {
         self.bump();
         self.pc.year_val = y.val;
         self.pc.year_digits = y.digits;
-        self.pc.month = 0i64.checked_sub(m.val)?;
-        self.pc.day = 0i64.checked_sub(d.val)?;
+        self.pc.month = self.ck_k(0i64.checked_sub(m.val), FailKind::AbortNoFetch)?;
+        self.pc.day = self.ck_k(0i64.checked_sub(d.val), FailKind::AbortNoFetch)?;
         Some(())
     }
 
@@ -1572,8 +2013,10 @@ impl<'a> Parser<'a> {
         Some(())
     }
 
-    /// tUNUMBER tMONTH [tSNUMBER] — 'D Mon' / '17-JUN-1992'.
-    fn date_num_month(&mut self) -> Option<()> {
+    /// tUNUMBER tMONTH [tUNUMBER|tSNUMBER] — 'D Mon' / '17-JUN-1992'
+    /// / 'D Mon YYYY'.  Returns defer=true for the two-component
+    /// form (a year may still follow).
+    fn date_num_month(&mut self) -> Option<bool> {
         let d = match self.peek() {
             Tk::Num {
                 signed: false, val, ..
@@ -1587,24 +2030,42 @@ impl<'a> Parser<'a> {
         };
         self.pc.day = d;
         self.pc.month = m;
-        if let Tk::Num {
-            signed: true,
-            neg,
-            val,
-            digits,
-        } = self.peek()
-        {
-            let y = TextInt { neg, val, digits };
-            self.bump();
-            self.pc.year_val = 0i64.checked_sub(y.val)?;
-            self.pc.year_digits = y.digits;
+        match self.peek() {
+            // tUNUMBER tMONTH tSNUMBER — year negated (17-JUN-1992).
+            Tk::Num {
+                signed: true,
+                neg,
+                val,
+                digits,
+            } => {
+                let y = TextInt { neg, val, digits };
+                self.bump();
+                self.pc.year_val = self.ck_k(0i64.checked_sub(y.val), FailKind::AbortNoFetch)?;
+                self.pc.year_digits = y.digits;
+            }
+            // tUNUMBER tMONTH tUNUMBER — plain year.
+            Tk::Num {
+                signed: false,
+                val,
+                digits,
+                ..
+            } => {
+                self.bump();
+                self.pc.year_val = val;
+                self.pc.year_digits = digits;
+            }
+            _ => {
+                self.pc.dates_seen += 1;
+                return Some(true);
+            }
         }
         self.pc.dates_seen += 1;
-        Some(())
+        Some(false)
     }
 
-    /// Slash dates: UNUM '/' UNUM ['/' UNUM].
-    fn date_slash(&mut self) -> Option<()> {
+    /// Slash dates: UNUM '/' UNUM ['/' UNUM].  Returns defer=true
+    /// for the two-component form (a third '/' component may follow).
+    fn date_slash(&mut self) -> Option<bool> {
         let first = match self.peek() {
             Tk::Num {
                 signed: false,
@@ -1650,12 +2111,28 @@ impl<'a> Parser<'a> {
             };
             if first.digits >= 4 {
                 // YYYY/M/D
+                if self.pc.debug {
+                    let line = format!(
+                        "warning: value {} has {} digits. Assuming YYYY/MM/DD\n",
+                        first.val, first.digits
+                    )
+                    .into_bytes();
+                    dbg_line(&mut self.pc, &line);
+                }
                 self.pc.year_val = first.val;
                 self.pc.year_digits = first.digits;
                 self.pc.month = second;
                 self.pc.day = third.val;
             } else {
                 // MM/DD/YY[YY]
+                if self.pc.debug {
+                    let line = format!(
+                        "warning: value {} has less than 4 digits. Assuming MM/DD/YY[YY]\n",
+                        first.val
+                    )
+                    .into_bytes();
+                    dbg_line(&mut self.pc, &line);
+                }
                 self.pc.month = first.val;
                 self.pc.day = second;
                 self.pc.year_val = third.val;
@@ -1664,13 +2141,16 @@ impl<'a> Parser<'a> {
         } else {
             self.pc.month = first.val;
             self.pc.day = second;
+            self.pc.dates_seen += 1;
+            return Some(true);
         }
         self.pc.dates_seen += 1;
-        Some(())
+        Some(false)
     }
 
-    /// Month-name dates.
-    fn date_month(&mut self) -> Option<()> {
+    /// Month-name dates.  Returns defer=true when the tail can
+    /// still accept ',' tUNUMBER (tMONTH tUNUMBER form).
+    fn date_month(&mut self) -> Option<bool> {
         let m = match self.peek() {
             Tk::Word(Word::Month(m)) => m,
             _ => return None,
@@ -1700,9 +2180,11 @@ impl<'a> Parser<'a> {
                         }
                         _ => return None,
                     }
+                    self.pc.dates_seen += 1;
+                    return Some(false);
                 }
                 self.pc.dates_seen += 1;
-                Some(())
+                Some(true)
             }
             // tMONTH tSNUMBER tSNUMBER (JUN-17-1992)
             Tk::Num { signed: true, .. } => {
@@ -1727,26 +2209,28 @@ impl<'a> Parser<'a> {
                 };
                 self.bump();
                 self.pc.month = m;
-                self.pc.day = 0i64.checked_sub(d.val)?;
-                self.pc.year_val = 0i64.checked_sub(y.val)?;
+                self.pc.day = self.ck_k(0i64.checked_sub(d.val), FailKind::AbortNoFetch)?;
+                self.pc.year_val = self.ck_k(0i64.checked_sub(y.val), FailKind::AbortNoFetch)?;
                 self.pc.year_digits = y.digits;
                 self.pc.dates_seen += 1;
-                Some(())
+                Some(false)
             }
             _ => None,
         }
     }
 
-    /// day productions.
-    fn day_item(&mut self) -> Option<()> {
+    /// day productions.  Returns defer=true for bare tDAY (a ','
+    /// may still follow); the comma and ordinal/number forms are
+    /// lookahead-free at the tail.
+    fn day_item(&mut self) -> Option<bool> {
         match self.peek() {
             Tk::Word(Word::Wday(d)) => {
                 self.bump();
                 self.pc.day_number = d;
                 self.pc.day_ordinal = 0;
-                self.eat(Tk::Comma);
+                let defer = !self.eat(Tk::Comma);
                 self.pc.days_seen += 1;
-                Some(())
+                Some(defer)
             }
             Tk::Word(Word::Ordinal(o)) => {
                 if !matches!(self.at(1), Tk::Word(Word::Wday(_))) {
@@ -1757,8 +2241,9 @@ impl<'a> Parser<'a> {
                     Tk::Word(Word::Wday(d)) => {
                         self.pc.day_ordinal = o;
                         self.pc.day_number = d;
+                        self.pc.debug_ordinal_day_seen = true;
                         self.pc.days_seen += 1;
-                        Some(())
+                        Some(false)
                     }
                     _ => None,
                 }
@@ -1771,8 +2256,9 @@ impl<'a> Parser<'a> {
                     Tk::Word(Word::Wday(d)) => {
                         self.pc.day_ordinal = val;
                         self.pc.day_number = d;
+                        self.pc.debug_ordinal_day_seen = true;
                         self.pc.days_seen += 1;
-                        Some(())
+                        Some(false)
                     }
                     _ => None,
                 }
@@ -1781,7 +2267,9 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// relunit_snumber inner: tSNUMBER <unit>.
+    /// relunit_snumber inner: tSNUMBER <unit>.  The number is
+    /// consumed before the unit check so a failure leaves pos at
+    /// the lookahead token, like the C shift-then-decide parser.
     fn relsnum_unit(&mut self) -> Option<Rel> {
         let val = match self.peek() {
             Tk::Num {
@@ -1789,18 +2277,18 @@ impl<'a> Parser<'a> {
             } => val,
             _ => return None,
         };
-        if !matches!(self.at(1), Tk::Word(Word::Unit(_, _))) {
-            return None;
-        }
         self.bump();
-        match self.bump() {
+        match self.peek() {
             Tk::Word(Word::Unit(kind, mult)) => {
+                self.bump();
                 let v = val;
                 let mut r = Rel::default();
                 match kind {
                     UnitKind::Year => r.year = v,
                     UnitKind::Month => r.month = v,
-                    UnitKind::Day => r.day = v * mult,
+                    UnitKind::Day => {
+                        r.day = self.ck_k(v.checked_mul(mult), FailKind::AbortNoFetch)?
+                    }
                     UnitKind::Hour => r.hour = v,
                     UnitKind::Minute => r.minutes = v,
                     UnitKind::Second => r.seconds = v,
@@ -1815,17 +2303,17 @@ impl<'a> Parser<'a> {
     fn relunit(&mut self) -> Option<Rel> {
         match self.peek() {
             Tk::Word(Word::Ordinal(o)) => {
-                if !matches!(self.at(1), Tk::Word(Word::Unit(_, _))) {
-                    return None;
-                }
                 self.bump();
-                match self.bump() {
+                match self.peek() {
                     Tk::Word(Word::Unit(kind, mult)) => {
+                        self.bump();
                         let mut r = Rel::default();
                         match kind {
                             UnitKind::Year => r.year = o,
                             UnitKind::Month => r.month = o,
-                            UnitKind::Day => r.day = o * mult,
+                            UnitKind::Day => {
+                                r.day = self.ck_k(o.checked_mul(mult), FailKind::AbortNoFetch)?
+                            }
                             UnitKind::Hour => r.hour = o,
                             UnitKind::Minute => r.minutes = o,
                             UnitKind::Second => r.seconds = o,
@@ -1838,17 +2326,17 @@ impl<'a> Parser<'a> {
             Tk::Num {
                 signed: false, val, ..
             } => {
-                if !matches!(self.at(1), Tk::Word(Word::Unit(_, _))) {
-                    return None;
-                }
                 self.bump();
-                match self.bump() {
+                match self.peek() {
                     Tk::Word(Word::Unit(kind, mult)) => {
+                        self.bump();
                         let mut r = Rel::default();
                         match kind {
                             UnitKind::Year => r.year = val,
                             UnitKind::Month => r.month = val,
-                            UnitKind::Day => r.day = val * mult,
+                            UnitKind::Day => {
+                                r.day = self.ck_k(val.checked_mul(mult), FailKind::AbortNoFetch)?
+                            }
                             UnitKind::Hour => r.hour = val,
                             UnitKind::Minute => r.minutes = val,
                             UnitKind::Second => r.seconds = val,
@@ -1860,22 +2348,23 @@ impl<'a> Parser<'a> {
             }
             Tk::Num { signed: true, .. } => self.relsnum_unit(),
             Tk::Dec {
-                signed: true,
+                signed: _,
                 sec,
                 nsec,
                 ..
             } => {
-                if !matches!(self.at(1), Tk::Word(Word::Unit(UnitKind::Second, _))) {
-                    return None;
+                self.bump();
+                match self.peek() {
+                    Tk::Word(Word::Unit(UnitKind::Second, _)) => {
+                        self.bump();
+                        Some(Rel {
+                            seconds: sec,
+                            ns: nsec,
+                            ..Rel::default()
+                        })
+                    }
+                    _ => None,
                 }
-                self.bump();
-                self.bump();
-                let r = Rel {
-                    seconds: sec,
-                    ns: nsec,
-                    ..Rel::default()
-                };
-                Some(r)
             }
             Tk::Word(Word::Unit(kind, mult)) => {
                 self.bump();
@@ -1894,41 +2383,42 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// rel := relunit [tAGO] | dayshift
-    fn rel_item(&mut self) -> Option<()> {
+    /// rel := relunit [tAGO|tHENCE] | dayshift.
+    /// Returns defer=true when no ago/hence followed (tAGO may
+    /// still come); dayshift and ago/hence forms are tail-complete.
+    fn rel_item(&mut self) -> Option<bool> {
         if let Tk::Word(Word::DayShift(d)) = self.peek() {
             self.bump();
-            self.pc.rel.day += d;
-            self.pc.rels_seen += 1;
-            return Some(());
+            let r = Rel {
+                day: d,
+                ..Rel::default()
+            };
+            self.apply_rel(r, false)?;
+            return Some(false);
         }
         let mut r = self.relunit()?;
         // relunit tAGO → apply factor -1 to THIS relunit only.
         match self.peek() {
             Tk::Word(Word::Ago) => {
                 self.bump();
-                r.year = -r.year;
-                r.month = -r.month;
-                r.day = -r.day;
-                r.hour = -r.hour;
-                r.minutes = -r.minutes;
-                r.seconds = -r.seconds;
-                r.ns = -r.ns;
+                r.year = self.ck_k(r.year.checked_neg(), FailKind::AbortNoFetch)?;
+                r.month = self.ck_k(r.month.checked_neg(), FailKind::AbortNoFetch)?;
+                r.day = self.ck_k(r.day.checked_neg(), FailKind::AbortNoFetch)?;
+                r.hour = self.ck_k(r.hour.checked_neg(), FailKind::AbortNoFetch)?;
+                r.minutes = self.ck_k(r.minutes.checked_neg(), FailKind::AbortNoFetch)?;
+                r.seconds = self.ck_k(r.seconds.checked_neg(), FailKind::AbortNoFetch)?;
+                r.ns = self.ck_k(r.ns.checked_neg(), FailKind::AbortNoFetch)?;
             }
             Tk::Word(Word::Hence) => {
                 self.bump();
             }
-            _ => {}
+            _ => {
+                self.apply_rel(r, true)?;
+                return Some(true);
+            }
         }
-        self.pc.rel.year += r.year;
-        self.pc.rel.month += r.month;
-        self.pc.rel.day += r.day;
-        self.pc.rel.hour += r.hour;
-        self.pc.rel.minutes += r.minutes;
-        self.pc.rel.seconds += r.seconds;
-        self.pc.rel.ns += r.ns;
-        self.pc.rels_seen += 1;
-        Some(())
+        self.apply_rel(r, false)?;
+        Some(false)
     }
 
     /// digits_to_date_time port.
@@ -1938,6 +2428,7 @@ impl<'a> Parser<'a> {
             && self.pc.rels_seen == 0
             && (self.pc.times_seen != 0 || 2 < t.digits)
         {
+            self.pc.year_seen = true;
             self.pc.year_val = t.val;
             self.pc.year_digits = t.digits;
         } else if t.digits > 4 {
@@ -1989,162 +2480,247 @@ impl<'a> Parser<'a> {
         self.bump();
         let r = self.relsnum_unit()?;
         self.digits_to_date_time(t);
-        self.pc.rel.year += r.year;
-        self.pc.rel.month += r.month;
-        self.pc.rel.day += r.day;
-        self.pc.rel.hour += r.hour;
-        self.pc.rel.minutes += r.minutes;
-        self.pc.rel.seconds += r.seconds;
-        self.pc.rel.ns += r.ns;
+        self.apply_rel(r, false)
+    }
+
+    /// Apply a parsed relunit to pc->rel with ckd semantics
+    /// (apply_relative_time factor=1); None on overflow.
+    fn apply_rel(&mut self, r: Rel, fetch: bool) -> Option<()> {
+        let k = if fetch {
+            FailKind::AbortFetch
+        } else {
+            FailKind::AbortNoFetch
+        };
+        self.pc.rel.ns = self.ck_k(self.pc.rel.ns.checked_add(r.ns), k)?;
+        self.pc.rel.seconds = self.ck_k(self.pc.rel.seconds.checked_add(r.seconds), k)?;
+        self.pc.rel.minutes = self.ck_k(self.pc.rel.minutes.checked_add(r.minutes), k)?;
+        self.pc.rel.hour = self.ck_k(self.pc.rel.hour.checked_add(r.hour), k)?;
+        self.pc.rel.day = self.ck_k(self.pc.rel.day.checked_add(r.day), k)?;
+        self.pc.rel.month = self.ck_k(self.pc.rel.month.checked_add(r.month), k)?;
+        self.pc.rel.year = self.ck_k(self.pc.rel.year.checked_add(r.year), k)?;
         self.pc.rels_seen += 1;
         Some(())
     }
 
-    /// zone item.
-    fn zone_item(&mut self) -> Option<()> {
+    /// zone item — returns (kind, defer).  defer=true when the
+    /// item's tail can still take an extension (tDST, relunit, or
+    /// zone offset after a bare tZONE/'T').
+    fn zone_item(&mut self) -> Option<(ItemKind, bool)> {
         match self.peek() {
+            Tk::Word(Word::LocalZone(v)) => {
+                // local_zone := tLOCAL_ZONE [tDST]
+                self.bump();
+                self.pc.local_isdst = v;
+                if self.eat(Tk::Word(Word::Dst)) {
+                    self.pc.local_isdst = 1;
+                    self.pc.dsts_seen += 1;
+                    self.pc.local_zones_seen += 1;
+                    return Some((ItemKind::LocalZone, false));
+                }
+                self.pc.local_zones_seen += 1;
+                Some((ItemKind::LocalZone, true))
+            }
             Tk::Word(Word::Zone(val, is_dst)) => {
                 let (val, is_dst) = (val, is_dst);
                 self.bump();
                 self.pc.time_zone = val + if is_dst { 3600 } else { 0 };
                 self.pc.zones_seen += 1;
-                match self.peek() {
-                    // tZONE tDST → time_zone = $1 + 3600 (overwrite).
-                    Tk::Word(Word::Dst) if !is_dst => {
-                        self.bump();
-                        self.pc.time_zone = val + 3600;
+                if !is_dst {
+                    match self.peek() {
+                        // tZONE tDST → time_zone = $1 + 3600.
+                        Tk::Word(Word::Dst) => {
+                            self.bump();
+                            self.pc.time_zone = val + 3600;
+                        }
+                        // tZONE relunit_snumber — a signed number
+                        // followed by a unit word.
+                        Tk::Num { signed: true, .. }
+                            if matches!(self.at(1), Tk::Word(Word::Unit(_, _))) =>
+                        {
+                            let r = self.relsnum_unit()?;
+                            self.apply_rel(r, false)?;
+                            debug_print_relative_time(&mut self.pc, "relative");
+                        }
+                        // tZONE tSNUMBER o_colon_minutes.  The empty
+                        // o_colon_minutes reduction consults lookahead
+                        // (defer); an explicit ':mm' does not.
+                        Tk::Num { signed: true, .. } => {
+                            let has_mm = matches!(self.at(1), Tk::Colon);
+                            let off = self.hhmm_zone()?;
+                            self.pc.time_zone =
+                                self.ck_k(off.checked_add(val), FailKind::AbortNoFetch)?;
+                            return Some((ItemKind::Zone, !has_mm));
+                        }
+                        _ => return Some((ItemKind::Zone, true)),
                     }
-                    // tZONE tSNUMBER o_colon_minutes → hhmm + zone val.
-                    Tk::Num { signed: true, .. } if !is_dst => {
-                        let off = self.hhmm_zone()?;
-                        self.pc.time_zone = off + val;
-                    }
-                    _ => {}
                 }
-                Some(())
+                Some((ItemKind::Zone, false))
             }
             Tk::Ttem => {
                 self.bump();
                 self.pc.time_zone = -7 * HOUR;
                 self.pc.zones_seen += 1;
-                // 'T' relunit_snumber
+                // 'T' relunit_snumber — commits once a signed
+                // number follows, like the C shift-then-decide.
                 if matches!(self.peek(), Tk::Num { signed: true, .. }) {
-                    if let Some(r) = self.relsnum_unit() {
-                        self.pc.rel.year += r.year;
-                        self.pc.rel.month += r.month;
-                        self.pc.rel.day += r.day;
-                        self.pc.rel.hour += r.hour;
-                        self.pc.rel.minutes += r.minutes;
-                        self.pc.rel.seconds += r.seconds;
-                        self.pc.rel.ns += r.ns;
-                        self.pc.rels_seen += 1;
-                    }
+                    let r = self.relsnum_unit()?;
+                    self.apply_rel(r, false)?;
+                    debug_print_relative_time(&mut self.pc, "relative");
+                    return Some((ItemKind::Zone, false));
                 }
-                Some(())
+                Some((ItemKind::Zone, true))
             }
             _ => None,
         }
     }
 
-    /// One grammar item.
-    fn item(&mut self) -> Option<()> {
+    /// One grammar item — returns (kind, defer).  defer=true marks
+    /// productions whose tail reduction consults lookahead in the C
+    /// parser, so a pending '?' lex diagnostic prints before the
+    /// item's "parsed X part" line.
+    fn item(&mut self) -> Option<(ItemKind, bool)> {
         let start = self.pos;
+        self.fail_kind = FailKind::None;
 
-        // datetime: iso_8601_date 'T' iso_8601_time
+        // datetime: iso_8601_date 'T' iso_8601_time — once the
+        // UNUM SNUM SNUM 'T' prefix is seen the C parser has
+        // committed to the datetime production; failure is final.
         if matches!(self.at(0), Tk::Num { signed: false, .. })
             && matches!(self.at(1), Tk::Num { signed: true, .. })
             && matches!(self.at(2), Tk::Num { signed: true, .. })
             && matches!(self.at(3), Tk::Ttem)
         {
-            if self.iso_8601_datetime().is_some() {
-                return Some(());
-            }
-            self.pos = start;
+            self.iso_8601_datetime()?;
+            return Some((ItemKind::Datetime, true));
         }
 
         match self.peek() {
-            Tk::Word(Word::DayShift(_)) => self.rel_item(),
-            Tk::Word(Word::Wday(_)) => self.day_item(),
+            Tk::Word(Word::DayShift(_)) => self.rel_item().map(|d| (ItemKind::Relative, d)),
+            Tk::Word(Word::Wday(_)) => self.day_item().map(|d| (ItemKind::Day, d)),
             Tk::Word(Word::Ordinal(_)) => {
-                if self.day_item().is_some() {
-                    Some(())
+                if let Some(d) = self.day_item() {
+                    Some((ItemKind::Day, d))
                 } else {
                     self.pos = start;
-                    self.rel_item()
+                    self.fail_kind = FailKind::None;
+                    self.rel_item().map(|d| (ItemKind::Relative, d))
                 }
             }
-            Tk::Word(Word::Month(_)) => self.date_month(),
-            Tk::Word(Word::Zone(_, _)) | Tk::Ttem => self.zone_item(),
-            Tk::Word(Word::Unit(_, _)) => self.rel_item(),
+            Tk::Word(Word::Month(_)) => self.date_month().map(|d| (ItemKind::Date, d)),
+            Tk::Word(Word::Zone(_, _)) | Tk::Word(Word::LocalZone(_)) | Tk::Ttem => {
+                self.zone_item()
+            }
+            Tk::Word(Word::Unit(_, _)) => self.rel_item().map(|d| (ItemKind::Relative, d)),
             Tk::Jtem => {
                 self.bump();
                 self.pc.j_zones += 1;
-                Some(())
+                Some((ItemKind::J, false))
             }
             Tk::Num { signed: false, .. } => match self.at(1) {
-                Tk::Colon => self.time_item(),
-                Tk::Slash => self.date_slash(),
-                Tk::Word(Word::Month(_)) => self.date_num_month(),
-                Tk::Word(Word::Wday(_)) => self.day_item(),
-                Tk::Word(Word::Meridian(_)) => self.time_item(),
+                Tk::Colon => self.time_item().map(|d| (ItemKind::Time, d)),
+                Tk::Slash => self.date_slash().map(|d| (ItemKind::Date, d)),
+                Tk::Word(Word::Month(_)) => self.date_num_month().map(|d| (ItemKind::Date, d)),
+                Tk::Word(Word::Wday(_)) => self.day_item().map(|d| (ItemKind::Day, d)),
+                Tk::Word(Word::Meridian(_)) => self.time_item().map(|d| (ItemKind::Time, d)),
                 Tk::Num { signed: true, .. } => {
-                    if matches!(self.at(2), Tk::Num { signed: true, .. }) {
-                        if self.iso_8601_date().is_some() {
+                    // A tSNUMBER lookahead shifts past `number` in
+                    // the C parser, committing to iso_8601_date /
+                    // zone_offset / relunit_snumber — resolved by the
+                    // token after the signed number.
+                    match self.at(2) {
+                        Tk::Num { signed: true, .. } => {
+                            // iso_8601_date — the three-number shape
+                            // is already verified, so this cannot fail.
+                            self.iso_8601_date()?;
                             self.pc.dates_seen += 1;
-                            return Some(());
+                            Some((ItemKind::Date, true))
                         }
-                        self.pos = start;
+                        Tk::Word(Word::Unit(_, _)) => {
+                            // hybrid := tUNUMBER relunit_snumber.
+                            let t = match self.peek() {
+                                Tk::Num {
+                                    signed: false,
+                                    val,
+                                    digits,
+                                    ..
+                                } => TextInt {
+                                    neg: false,
+                                    val,
+                                    digits,
+                                },
+                                _ => return None,
+                            };
+                            self.bump();
+                            let r = self.relsnum_unit()?;
+                            self.digits_to_date_time(t);
+                            self.apply_rel(r, false)?;
+                            Some((ItemKind::Hybrid, false))
+                        }
+                        _ => {
+                            // iso_8601_time := tUNUMBER zone_offset.
+                            // time_zone_hhmm failure is YYABORT — no
+                            // fallback to `number`.
+                            self.iso_8601_time()?;
+                            self.pc.times_seen += 1;
+                            Some((ItemKind::Time, true))
+                        }
                     }
-                    if self.hybrid_item().is_some() {
-                        return Some(());
-                    }
-                    self.pos = start;
-                    self.number_item()
                 }
-                Tk::Word(Word::Unit(_, _)) => self.rel_item(),
+                Tk::Word(Word::Unit(_, _)) => self.rel_item().map(|d| (ItemKind::Relative, d)),
                 _ => {
                     if self.hybrid_item().is_some() {
-                        return Some(());
+                        return Some((ItemKind::Hybrid, false));
                     }
                     self.pos = start;
-                    self.number_item()
+                    self.fail_kind = FailKind::None;
+                    self.number_item().map(|()| (ItemKind::Number, true))
                 }
             },
-            Tk::Num { signed: true, .. } => self.rel_item(),
-            Tk::Dec { .. } => self.rel_item(),
+            Tk::Num { signed: true, .. } => self.rel_item().map(|d| (ItemKind::Relative, d)),
+            Tk::Dec { .. } => self.rel_item().map(|d| (ItemKind::Relative, d)),
             _ => None,
         }
     }
 
     fn parse_items(&mut self) -> Option<()> {
         while self.peek() != Tk::End {
-            self.item()?;
+            // The item's whole debug block (mid-parse warnings and
+            // relative prints plus the "parsed X part" line) is
+            // appended contiguously; last_mark lets a deferred last
+            // item move behind a pending lex diagnostic on failure.
+            let mark = self.pc.dbg.len();
+            let (kind, defer) = match self.item() {
+                Some(kd) => kd,
+                None => {
+                    self.pc.dbg.truncate(mark);
+                    return None;
+                }
+            };
+            self.last_mark = mark;
+            self.last_defer = defer;
+            // item: action — relative/hybrid print the cumulative
+            // relative values; everything else prints current time.
+            let (name, relative) = match kind {
+                ItemKind::Datetime => ("datetime", false),
+                ItemKind::Time => ("time", false),
+                ItemKind::LocalZone => ("local_zone", false),
+                ItemKind::J => ("J", false),
+                ItemKind::Zone => ("zone", false),
+                ItemKind::Date => ("date", false),
+                ItemKind::Day => ("day", false),
+                ItemKind::Relative => ("relative", true),
+                ItemKind::Number => ("number", false),
+                ItemKind::Hybrid => ("hybrid", true),
+            };
+            if relative {
+                debug_print_relative_time(&mut self.pc, name);
+            } else {
+                debug_print_current_time(&mut self.pc, name);
+            }
         }
+        self.completed = true;
         Some(())
     }
-}
-
-/// mktime_ok port.
-fn mktime_ok(tm0: &Tm0, tm1: &Tm0) -> bool {
-    tm0.year == tm1.year
-        && tm0.mon == tm1.mon
-        && tm0.mday == tm1.mday
-        && tm0.hour == tm1.hour
-        && tm0.min == tm1.min
-        && tm0.sec == tm1.sec
-}
-
-/// to_tm_year port.
-fn to_tm_year(val: i64, digits: usize) -> Option<i32> {
-    let mut year = val;
-    if 0 <= year && digits == 2 {
-        year += if year < 69 { 2000 } else { 1900 };
-    }
-    let tm_year = year.checked_sub(1900)?;
-    if tm_year < i64::from(i32::MIN) || tm_year > i64::from(i32::MAX) {
-        return None;
-    }
-    Some(tm_year as i32)
 }
 
 fn i32v(v: i64) -> Option<i32> {
@@ -2155,56 +2731,95 @@ fn i32v(v: i64) -> Option<i32> {
     }
 }
 
-/// timegm(3): epoch for broken-down UTC fields.
-fn timegm_fields(f: &Tm0) -> i64 {
-    // Tm0 uses libc tm convention: year is years since 1900, mon is 0-based.
-    let cal_year = i64::from(f.year) + 1900;
-    let mon = i64::from(f.mon) + 1;
-    let y = if mon <= 2 { cal_year - 1 } else { cal_year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = (mon + 9).rem_euclid(12);
-    let doy = (153 * mp + 2) / 5 + i64::from(f.mday) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146097 + doe - 719468;
-    days * 86400 + i64::from(f.hour) * 3600 + i64::from(f.min) * 60 + i64::from(f.sec)
+/// Timezone context for parse_datetime2's tzdefault/tzstring
+/// parameters and the --debug transcript.
+struct TzInfo {
+    /// TZ="..." prefix value (unescaped), if present.
+    prefix: Option<Vec<u8>>,
+    /// getenv("TZ") captured before any prefix was applied.
+    env: Option<Vec<u8>>,
 }
 
-/// Weekday (0=Sunday) of a calendar date — days-from-civil; epoch
-/// 1970-01-01 was Thursday (4).
-fn wday_of(y: i32, m: i32, d: i32) -> i64 {
-    let yi = if m <= 2 {
-        i64::from(y) - 1
-    } else {
-        i64::from(y)
-    };
-    let era = if yi >= 0 { yi } else { yi - 399 } / 400;
-    let yoe = yi - era * 400;
-    let mp = (i64::from(m) + 9).rem_euclid(12);
-    let doy = (153 * mp + 2) / 5 + i64::from(d) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146097 + doe - 719468;
-    (days + 4).rem_euclid(7)
+impl TzInfo {
+    /// tzstring: the prefix value if given, else the environment
+    /// value (NULL when neither exists).
+    fn tzstring(&self) -> Option<&[u8]> {
+        self.prefix.as_deref().or(self.env.as_deref())
+    }
+}
+
+/// Result of parse_datetime_ex: the parsed time plus the --debug
+/// transcript (empty when debug is off).
+pub struct ParseResult {
+    pub ts: Option<Ts>,
+    pub transcript: Vec<u8>,
+}
+
+fn get_env_tz() -> Option<Vec<u8>> {
+    // SAFETY: getenv returns a valid C string or NULL.
+    unsafe {
+        let p = libc::getenv(c"TZ".as_ptr());
+        if p.is_null() {
+            None
+        } else {
+            Some(std::ffi::CStr::from_ptr(p).to_bytes().to_vec())
+        }
+    }
+}
+
+fn set_env_tz(v: Option<&[u8]>) {
+    // SAFETY: setenv/unsetenv/tzset; single-threaded tool.
+    unsafe {
+        match v {
+            Some(val) => {
+                if let Ok(c) = CString::new(val) {
+                    libc::setenv(c"TZ".as_ptr(), c.as_ptr(), 1);
+                }
+            }
+            None => {
+                libc::unsetenv(c"TZ".as_ptr());
+            }
+        }
+        libc::tzset();
+    }
 }
 
 /// Parse a -d date string relative to `base`.
 pub fn parse_datetime(s: &[u8], base: &Ts) -> Option<Ts> {
-    let input: &[u8] = if s.is_empty() { b"0" } else { s };
+    parse_datetime_ex(s, base, false).ts
+}
 
-    // Optional TZ="..." prefix — applied via setenv around the whole
-    // parse (mktime/localtime consult TZ dynamically).
-    let mut tz_val: Option<String> = None;
-    let mut p = input;
+/// parse_datetime2 port: `debug` enables the gnulib --debug
+/// transcript, returned in `transcript` (stderr-format bytes with
+/// the hardcoded "date: " herald).
+pub fn parse_datetime_ex(s: &[u8], base: &Ts, debug: bool) -> ParseResult {
+    // Skip leading blanks (c_isspace).
+    let mut p = s;
+    while let Some((&c, rest)) = p.split_first() {
+        if is_space(c) {
+            p = rest;
+        } else {
+            break;
+        }
+    }
+
+    // Optional TZ="..." prefix (only \\ and \" escapes are valid;
+    // anything else rejects the whole prefix).
+    let mut tz_prefix: Option<Vec<u8>> = None;
     if p.len() >= 4 && &p[..4] == b"TZ=\"" {
-        let mut j = 4;
+        let tzbase = &p[4..];
         let mut val = Vec::new();
+        let mut j = 0usize;
         let mut ok = false;
-        while j < p.len() {
-            let c = p[j];
-            if c == b'\\' && j + 1 < p.len() && (p[j + 1] == b'\\' || p[j + 1] == b'"') {
-                val.push(p[j + 1]);
-                j += 2;
-                continue;
+        while j < tzbase.len() {
+            let c = tzbase[j];
+            if c == b'\\' {
+                if j + 1 < tzbase.len() && (tzbase[j + 1] == b'\\' || tzbase[j + 1] == b'"') {
+                    val.push(tzbase[j + 1]);
+                    j += 2;
+                    continue;
+                }
+                break;
             }
             if c == b'"' {
                 ok = true;
@@ -2215,65 +2830,48 @@ pub fn parse_datetime(s: &[u8], base: &Ts) -> Option<Ts> {
         }
         if ok {
             let mut k = j + 1;
-            while k < p.len() && is_space(p[k]) {
+            while k < tzbase.len() && is_space(tzbase[k]) {
                 k += 1;
             }
-            if let Ok(v) = String::from_utf8(val) {
-                tz_val = Some(v);
-                p = &p[k..];
-            }
+            tz_prefix = Some(val);
+            p = &tzbase[k..];
         }
     }
 
-    // Save process TZ so a TZ="..." prefix can be applied around the
-    // whole parse and then restored (gnulib uses a private timezone;
-    // mutating the process env is the closest faithful equivalent).
-    let saved_tz: Option<Option<String>> = if let Some(tz) = &tz_val {
-        // SAFETY: getenv returns a valid C string or NULL.
-        let old = unsafe {
-            let p = libc::getenv(c"TZ".as_ptr());
-            if p.is_null() {
-                None
-            } else {
-                Some(std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned())
-            }
-        };
-        let c = CString::new(tz.as_bytes()).ok()?;
-        // SAFETY: setenv/tzset; single-threaded tool.
-        unsafe {
-            libc::setenv(c"TZ".as_ptr(), c.as_ptr(), 1);
-            libc::tzset();
-        }
+    // Capture the environment timezone before applying the prefix.
+    let env_tz = get_env_tz();
+
+    // The empty string parses like "0".
+    if p.is_empty() {
+        p = b"0";
+    }
+
+    let tzinfo = TzInfo {
+        prefix: tz_prefix,
+        env: env_tz,
+    };
+
+    // gnulib uses a private timezone_t for the prefix; mutating the
+    // process TZ around the whole parse is the equivalent.
+    let saved_tz = if tzinfo.prefix.is_some() {
+        let old = tzinfo.env.clone();
+        set_env_tz(tzinfo.prefix.as_deref());
         Some(old)
     } else {
         None
     };
 
-    let result = parse_datetime_inner(p, base);
+    let result = parse_datetime_inner(p, base, debug, &tzinfo);
 
     if let Some(old) = saved_tz {
-        // SAFETY: restore prior TZ state.
-        unsafe {
-            match old {
-                Some(v) => {
-                    if let Ok(c) = CString::new(v) {
-                        libc::setenv(c"TZ".as_ptr(), c.as_ptr(), 1);
-                    }
-                }
-                None => {
-                    libc::unsetenv(c"TZ".as_ptr());
-                }
-            }
-            libc::tzset();
-        }
+        set_env_tz(old.as_deref());
     }
     result
 }
 
 /// Inner parse (no TZ handling) — split so the TZ wrapper can
 /// save/restore the environment around it.
-fn parse_datetime_inner(s: &[u8], base: &Ts) -> Option<Ts> {
-    let toks = lex(s)?;
+fn parse_datetime_inner(s: &[u8], base: &Ts, debug: bool, tzinfo: &TzInfo) -> ParseResult {
     let mut pc = Pc {
         year_val: 0,
         year_digits: 0,
@@ -2297,41 +2895,131 @@ fn parse_datetime_inner(s: &[u8], base: &Ts) -> Option<Ts> {
         rel: Rel::default(),
         timespec_seen: false,
         timespec: Ts::default(),
+        year_seen: false,
+        local_zones_seen: 0,
+        local_isdst: 0,
+        dsts_seen: 0,
+        lz: [None, None],
+        debug,
+        dbg: Vec::new(),
+        debug_dates_seen: false,
+        debug_days_seen: false,
+        debug_times_seen: false,
+        debug_local_zones_seen: false,
+        debug_zones_seen: false,
+        debug_year_seen: false,
+        debug_ordinal_day_seen: false,
     };
     seed_pc(&mut pc, base);
 
+    let lexed = lex(s, &pc.lz);
     let mut parser = Parser {
-        toks: &toks,
+        toks: &lexed.toks,
         pos: 0,
         pc,
+        completed: false,
+        last_mark: 0,
+        last_defer: false,
+        fail_kind: FailKind::None,
     };
 
-    // '@' timespec must be the entire spec.
+    // '@' timespec must be the entire spec (spec: timespec), and a
+    // pending lex failure still counts as a lookahead error.
     if parser.peek() == Tk::At {
         parser.bump();
-        let ts = parser.seconds()?;
-        if parser.peek() != Tk::End {
-            return None;
+        if let Some(ts) = parser.seconds() {
+            // spec: timespec reduces without consulting lookahead,
+            // so the debug line prints even when parsing fails.
+            parser.pc.timespec_seen = true;
+            parser.pc.timespec = ts;
+            debug_print_current_time(&mut parser.pc, "number of seconds");
+            if parser.peek() == Tk::End && lexed.fail.is_none() {
+                let out = finish(&mut parser.pc, tzinfo);
+                return ParseResult {
+                    ts: out,
+                    transcript: parser.pc.dbg,
+                };
+            }
         }
-        return Some(ts);
+        return parse_fail(parser, &lexed, s);
     }
 
-    parser.parse_items()?;
-
-    let cats = parser.pc.times_seen
-        | parser.pc.dates_seen
-        | parser.pc.days_seen
-        | (parser.pc.j_zones + parser.pc.zones_seen);
-    if cats > 1 {
-        return None;
+    let items_ok = parser.parse_items().is_some() && lexed.fail.is_none();
+    if !items_ok {
+        return parse_fail(parser, &lexed, s);
     }
 
-    finish(&mut parser.pc)
+    let out = finish(&mut parser.pc, tzinfo);
+    ParseResult {
+        ts: out,
+        transcript: parser.pc.dbg,
+    }
 }
 
-/// Seed pc broken-down fields from base (localtime of base.sec).
-fn seed_pc(pc: &mut Pc, base: &Ts) {
-    let mut tm = libc::tm {
+/// yyparse-failure path: emit the debug "parsing failed" lines.
+/// When the parser consumed every real token and the lexer hit an
+/// unknown word/overflow, the C parser fetched that '?' as the
+/// lookahead for the LAST item's tail reduction — so a deferred
+/// item's "parsed X part" block prints after the lex diagnostic.
+fn parse_fail(mut parser: Parser, lexed: &Lexed, input: &[u8]) -> ParseResult {
+    let n = input.len();
+    // The '?' was fetched as lookahead iff the parser consumed all
+    // real tokens (items done, or '@' spec reached End).
+    let at_end = parser.completed || parser.pos >= lexed.toks.len() - 1;
+    // A pending lex diagnostic is only emitted when the parser actually
+    // fetched the failing lookahead — an AbortNoFetch abort ran on an
+    // all-default reduction chain and never lexed past the last token.
+    let lex_pending = lexed.fail.is_some() && at_end && parser.fail_kind != FailKind::AbortNoFetch;
+    let (stopped, word) = match &lexed.fail {
+        Some((off, w)) if lex_pending => (*off, w.clone()),
+        _ => {
+            // pc->input sits past the last token the lexer returned:
+            // past the lookahead that caused a syntax error or an
+            // abort after a non-default reduction fetched lookahead;
+            // past the last shifted token when an action YYABORT'd
+            // on an all-default reduction chain.
+            let idx = match parser.fail_kind {
+                FailKind::AbortNoFetch => parser.pos.saturating_sub(1),
+                _ => parser.pos.min(lexed.toks.len() - 1),
+            };
+            (lexed.ends.get(idx).copied().unwrap_or(n), None)
+        }
+    };
+    let emit_unknown = |parser: &mut Parser| {
+        if let Some(w) = &word {
+            let mut line = b"error: unknown word '".to_vec();
+            line.extend_from_slice(w);
+            line.extend_from_slice(b"'\n");
+            dbg_line(&mut parser.pc, &line);
+        }
+    };
+    if lex_pending && parser.completed && parser.last_defer {
+        // Move the last item's debug block behind the lex diagnostic.
+        let saved = parser.pc.dbg.split_off(parser.last_mark);
+        emit_unknown(&mut parser);
+        parser.pc.dbg.extend_from_slice(&saved);
+    } else {
+        emit_unknown(&mut parser);
+    }
+    if parser.pc.debug {
+        if stopped >= n {
+            dbg_fstr(&mut parser.pc, "error: parsing failed\n");
+        } else {
+            let mut line = b"error: parsing failed, stopped at '".to_vec();
+            line.extend_from_slice(&input[stopped.min(n)..]);
+            line.extend_from_slice(b"'\n");
+            dbg_line(&mut parser.pc, &line);
+        }
+    }
+    ParseResult {
+        ts: None,
+        transcript: parser.pc.dbg,
+    }
+}
+
+/// Zeroed libc::tm for mktime/localtime calls.
+fn zero_tm() -> libc::tm {
+    libc::tm {
         tm_sec: 0,
         tm_min: 0,
         tm_hour: 0,
@@ -2343,7 +3031,43 @@ fn seed_pc(pc: &mut Pc, base: &Ts) {
         tm_isdst: 0,
         tm_gmtoff: 0,
         tm_zone: std::ptr::null_mut(),
-    };
+    }
+}
+
+/// Zone abbreviation for populate_local_time_zone_table: tm_zone
+/// when non-empty (glibc), else strftime %Z.  None = absent.
+fn tm_zone_name(tm: &libc::tm) -> Option<Vec<u8>> {
+    // SAFETY: tm_zone is a valid NUL-terminated string or NULL.
+    unsafe {
+        if !tm.tm_zone.is_null() {
+            let c = std::ffi::CStr::from_ptr(tm.tm_zone);
+            if !c.to_bytes().is_empty() {
+                return Some(c.to_bytes().to_vec());
+            }
+        }
+    }
+    let v = strftime_bytes(b"%Z\0", tm);
+    if v.is_empty() {
+        None
+    } else {
+        Some(v)
+    }
+}
+
+/// populate_local_time_zone_table port.
+fn populate_lz(lz: &mut [Option<(Vec<u8>, i32)>; 2], tm: &libc::tm) {
+    let idx = if lz[0].is_some() { 1 } else { 0 };
+    lz[idx] = tm_zone_name(tm).map(|n| (n, tm.tm_isdst));
+    if idx == 0 {
+        lz[1] = None;
+    }
+}
+
+/// Seed pc broken-down fields from base (localtime of base.sec),
+/// then probe the local-zone table over the next three calendar
+/// quarters like parse_datetime_body.
+fn seed_pc(pc: &mut Pc, base: &Ts) {
+    let mut tm = zero_tm();
     let t = base.sec as libc::time_t;
     // SAFETY: localtime_r fills tm on success.
     let ok = unsafe { libc::localtime_r(&t, &mut tm) };
@@ -2366,100 +3090,681 @@ fn seed_pc(pc: &mut Pc, base: &Ts) {
     pc.nsec = base.nsec;
     pc.meridian = MER24;
     pc.base_isdst = tm.tm_isdst;
+
+    // populate_local_time_zone_table(&pc, &tmp)
+    populate_lz(&mut pc.lz, &tm);
+
+    // Probe the next three calendar quarters for a tm_isdst
+    // different from the one already recorded.
+    for quarter in 1..=3i64 {
+        let probe = match base.sec.checked_add(quarter * 90 * 24 * 60 * 60) {
+            Some(v) => v,
+            None => break,
+        };
+        let mut ptm = zero_tm();
+        let pt = probe as libc::time_t;
+        // SAFETY: localtime_r fills ptm on success.
+        if unsafe { libc::localtime_r(&pt, &mut ptm) }.is_null() {
+            continue;
+        }
+        let need = match &pc.lz[0] {
+            None => true,
+            Some((_, isdst)) => ptm.tm_isdst != *isdst,
+        };
+        if need {
+            populate_lz(&mut pc.lz, &ptm);
+            if let Some(second) = pc.lz[1].clone() {
+                if pc.lz[0].as_ref().is_some_and(|e| e.0 == second.0) {
+                    // Same abbreviation for standard and daylight —
+                    // the DST-ness is unknowable.
+                    pc.lz[0] = Some((second.0, -1));
+                    pc.lz[1] = None;
+                }
+                break;
+            }
+        }
+    }
 }
 
-/// Final assembly — parse_datetime_body tail.
-fn finish(pc: &mut Pc) -> Option<Ts> {
+/// Field-wise copy of a libc::tm (libc::tm is not Copy on all
+/// platforms).
+fn tm_clone(t: &libc::tm) -> libc::tm {
+    libc::tm {
+        tm_sec: t.tm_sec,
+        tm_min: t.tm_min,
+        tm_hour: t.tm_hour,
+        tm_mday: t.tm_mday,
+        tm_mon: t.tm_mon,
+        tm_year: t.tm_year,
+        tm_wday: t.tm_wday,
+        tm_yday: t.tm_yday,
+        tm_isdst: t.tm_isdst,
+        tm_gmtoff: t.tm_gmtoff,
+        tm_zone: t.tm_zone,
+    }
+}
+
+/// mktime_z port: the process TZ is already the effective zone
+/// (set by the TZ="..." wrapper), so this is a plain mktime with
+/// gnulib's tm_yday>=0 success check and copy-back semantics.
+/// Returns the epoch, or -1 on failure (tm left unchanged).
+fn mktime_z(tm: &mut libc::tm) -> i64 {
+    let mut t2 = tm_clone(tm);
+    t2.tm_yday = -1;
+    t2.tm_wday = -1;
+    t2.tm_gmtoff = 0;
+    t2.tm_zone = std::ptr::null_mut();
+    // SAFETY: t2 is a valid, fully-initialized libc::tm.
+    let t = unsafe { libc::mktime(&mut t2) } as i64;
+    if t2.tm_yday >= 0 {
+        *tm = t2;
+        t
+    } else {
+        -1
+    }
+}
+
+/// mktime_ok port for the epilogue's libc::tm pair.
+fn mktime_ok_z(tm0: &libc::tm, tm1: &libc::tm) -> bool {
+    tm1.tm_wday >= 0
+        && tm0.tm_sec == tm1.tm_sec
+        && tm0.tm_min == tm1.tm_min
+        && tm0.tm_hour == tm1.tm_hour
+        && tm0.tm_mday == tm1.tm_mday
+        && tm0.tm_mon == tm1.tm_mon
+        && tm0.tm_year == tm1.tm_year
+}
+
+/// "input timezone: ..." epilogue line.
+fn dbg_input_timezone(pc: &mut Pc, tzinfo: &TzInfo) {
+    let mut line = b"input timezone: ".to_vec();
     if pc.timespec_seen {
-        return Some(pc.timespec);
+        line.extend_from_slice(b"'@timespec' - always UTC");
+    } else if pc.zones_seen != 0 {
+        line.extend_from_slice(b"parsed date/time string");
+    } else if let Some(tz) = tzinfo.tzstring() {
+        if tzinfo.prefix.is_some() {
+            line.extend_from_slice(b"TZ=\"");
+            line.extend_from_slice(tz);
+            line.extend_from_slice(b"\" in date string");
+        } else if tz == b"UTC0" {
+            line.extend_from_slice(b"TZ=\"UTC0\" environment value or -u");
+        } else {
+            line.extend_from_slice(b"TZ=\"");
+            line.extend_from_slice(tz);
+            line.extend_from_slice(b"\" environment value");
+        }
+    } else {
+        line.extend_from_slice(b"system default");
+    }
+    if pc.local_zones_seen != 0 && pc.zones_seen == 0 && 0 < pc.local_isdst {
+        line.extend_from_slice(b", dst");
+    }
+    if pc.zones_seen != 0 {
+        line.extend_from_slice(b" (");
+        line.extend_from_slice(&time_zone_str(pc.time_zone));
+        line.push(b')');
+    }
+    line.push(b'\n');
+    dbg_line(pc, &line);
+}
+
+/// debug_mktime_not_ok port.
+fn debug_mktime_not_ok(pc: &mut Pc, tm0: &libc::tm, tm1: &libc::tm, time_zone_seen: bool) {
+    if !pc.debug {
+        return;
+    }
+    let eq_sec = tm0.tm_sec == tm1.tm_sec;
+    let eq_min = tm0.tm_min == tm1.tm_min;
+    let eq_hour = tm0.tm_hour == tm1.tm_hour;
+    let eq_mday = tm0.tm_mday == tm1.tm_mday;
+    let eq_month = tm0.tm_mon == tm1.tm_mon;
+    let eq_year = tm0.tm_year == tm1.tm_year;
+    let dst_shift = eq_sec && eq_min && !eq_hour && eq_mday && eq_month && eq_year;
+
+    dbg_fstr(pc, "error: invalid date/time value:\n");
+    let u = debug_strfdatetime(Some(pc), tm0);
+    let mut line = b"    user provided time: '".to_vec();
+    line.extend_from_slice(&u);
+    line.extend_from_slice(b"'\n");
+    dbg_line(pc, &line);
+    let n = debug_strfdatetime(Some(pc), tm1);
+    let mut line = b"       normalized time: '".to_vec();
+    line.extend_from_slice(&n);
+    line.extend_from_slice(b"'\n");
+    dbg_line(pc, &line);
+
+    // Marker line: "                                 %4s %2s %2s %2s %2s %2s"
+    // — 33 spaces, space-separated fixed-width fields, trailing
+    // whitespace trimmed (the C format is fixed-width).
+    let fields: [(bool, usize, &[u8]); 6] = [
+        (eq_year, 4, b"----"),
+        (eq_month, 2, b"--"),
+        (eq_mday, 2, b"--"),
+        (eq_hour, 2, b"--"),
+        (eq_min, 2, b"--"),
+        (eq_sec, 2, b"--"),
+    ];
+    let mut marker = vec![b' '; 33];
+    for (i, (eq, width, mark)) in fields.iter().enumerate() {
+        if i > 0 {
+            marker.push(b' ');
+        }
+        if *eq {
+            marker.extend(std::iter::repeat(b' ').take(*width));
+        } else {
+            marker.extend_from_slice(mark);
+        }
+    }
+    while marker.last() == Some(&b' ') {
+        marker.pop();
+    }
+    marker.push(b'\n');
+    dbg_line(pc, &marker);
+
+    dbg_fstr(pc, "     possible reasons:\n");
+    if dst_shift {
+        dbg_fstr(pc, "       nonexistent due to daylight-saving time;\n");
+    }
+    if !eq_mday && !eq_month {
+        dbg_fstr(pc, "       invalid day/month combination;\n");
+    }
+    dbg_fstr(pc, "       numeric values overflow;\n");
+    let reason: &[u8] = if time_zone_seen {
+        b"incorrect timezone"
+    } else {
+        b"missing timezone"
+    };
+    let mut line = b"       ".to_vec();
+    line.extend_from_slice(reason);
+    line.push(b'\n');
+    dbg_line(pc, &line);
+}
+
+/// "final:" epilogue block — runs on success only.
+fn dbg_final(pc: &mut Pc, tzinfo: &TzInfo, ts: Ts) {
+    if !pc.debug {
+        return;
+    }
+    // timezone: ...
+    let mut line = Vec::new();
+    match tzinfo.tzstring() {
+        None => line.extend_from_slice(b"timezone: system default\n"),
+        Some(tz) if tz == b"UTC0" => line.extend_from_slice(b"timezone: Universal Time\n"),
+        Some(tz) => {
+            line.extend_from_slice(b"timezone: TZ=\"");
+            line.extend_from_slice(tz);
+            line.extend_from_slice(b"\" environment value\n");
+        }
+    }
+    dbg_line(pc, &line);
+
+    let mut line = format!("final: {}.{:09} (epoch-seconds)\n", ts.sec, ts.nsec).into_bytes();
+    dbg_line(pc, &line);
+    line.clear();
+
+    // final: <UTC rendering> (UTC)
+    let t = ts.sec as libc::time_t;
+    let mut gmt = zero_tm();
+    // SAFETY: gmtime_r fills gmt on success.
+    if !unsafe { libc::gmtime_r(&t, &mut gmt) }.is_null() {
+        let u = debug_strfdatetime(None, &gmt);
+        let mut line = b"final: ".to_vec();
+        line.extend_from_slice(&u);
+        line.extend_from_slice(b" (UTC)\n");
+        dbg_line(pc, &line);
     }
 
-    let mut tm = Tm0 {
-        sec: i32v(pc.sec)?,
-        min: i32v(pc.minutes)?,
-        hour: i32v(pc.hour)?,
-        mday: i32v(pc.day)?,
-        mon: i32v(pc.month.checked_sub(1)?)?,
-        year: to_tm_year(pc.year_val, pc.year_digits)?,
-    };
+    // final: <local rendering> (UTC±off)
+    let mut lmt = zero_tm();
+    // SAFETY: localtime_r fills lmt on success (effective TZ).
+    if !unsafe { libc::localtime_r(&t, &mut lmt) }.is_null() {
+        let u = debug_strfdatetime(None, &lmt);
+        let mut line = b"final: ".to_vec();
+        line.extend_from_slice(&u);
+        line.extend_from_slice(b" (UTC");
+        line.extend_from_slice(&time_zone_str(lmt.tm_gmtoff));
+        line.extend_from_slice(b")\n");
+        dbg_line(pc, &line);
+    }
+}
 
-    let start_ns =
-        if pc.times_seen != 0 || (pc.rels_seen != 0 && pc.dates_seen == 0 && pc.days_seen == 0) {
-            let h = to_hour(pc.hour, pc.meridian)?;
-            tm.hour = h;
-            tm.min = i32v(pc.minutes)?;
-            tm.sec = i32v(pc.sec)?;
-            pc.nsec
-        } else {
-            tm.hour = 0;
-            tm.min = 0;
-            tm.sec = 0;
-            0
-        };
+/// parse_datetime_body epilogue — everything after yyparse.
+fn finish(pc: &mut Pc, tzinfo: &TzInfo) -> Option<Ts> {
+    if pc.debug {
+        dbg_input_timezone(pc, tzinfo);
+    }
 
-    // tm_isdst: -1 when any of dates/days/times seen, else base's.
-    let isdst = if (pc.dates_seen | pc.days_seen | pc.times_seen) != 0 {
-        -1
+    let result = if pc.timespec_seen {
+        Some(pc.timespec)
     } else {
-        pc.base_isdst
+        finish_body(pc)
     };
 
-    let (t0, mut cur) = mktime_fields_isdst(&tm, isdst)?;
-    if !mktime_ok(&tm, &cur) {
+    if let Some(ts) = result {
+        dbg_final(pc, tzinfo, ts);
+        Some(ts)
+    } else {
+        None
+    }
+}
+
+/// The non-timespec branch of parse_datetime_body.
+fn finish_body(pc: &mut Pc) -> Option<Ts> {
+    // Multiple-category check (bitwise-or of the category counts).
+    let cats = pc.times_seen
+        | pc.dates_seen
+        | pc.days_seen
+        | pc.dsts_seen
+        | (pc.j_zones + pc.local_zones_seen + pc.zones_seen);
+    if cats > 1 {
+        if pc.debug {
+            if pc.times_seen > 1 {
+                dbg_fstr(pc, "error: seen multiple time parts\n");
+            }
+            if pc.dates_seen > 1 {
+                dbg_fstr(pc, "error: seen multiple date parts\n");
+            }
+            if pc.days_seen > 1 {
+                dbg_fstr(pc, "error: seen multiple days parts\n");
+            }
+            if pc.dsts_seen > 1 {
+                dbg_fstr(pc, "error: seen multiple daylight-saving parts\n");
+            }
+            if pc.j_zones + pc.local_zones_seen + pc.zones_seen > 1 {
+                dbg_fstr(pc, "error: seen multiple time-zone parts\n");
+            }
+        }
         return None;
     }
-    let mut start = t0;
 
-    // Weekday adjustment.
-    if pc.days_seen != 0 && pc.dates_seen == 0 {
-        let wday = wday_of(cur.year + 1900, cur.mon + 1, cur.mday);
-        let mut day_ordinal = pc.day_ordinal;
-        if 0 < pc.day_ordinal && wday != pc.day_number {
-            day_ordinal -= 1;
+    // Build the struct tm fields.
+    let mut tm = zero_tm();
+
+    // to_tm_year (debug-aware).
+    let mut year = pc.year_val;
+    if 0 <= year && pc.year_digits == 2 {
+        year += if year < 69 { 2000 } else { 1900 };
+        if pc.debug {
+            let line = format!(
+                "warning: adjusting year value {} to {}\n",
+                pc.year_val, year
+            )
+            .into_bytes();
+            dbg_line(pc, &line);
         }
-        let dayincr = day_ordinal
-            .checked_mul(7)?
-            .checked_add((pc.day_number - wday + 7).rem_euclid(7))?;
-        cur.mday = cur.mday.checked_add(i32v(dayincr)?)?;
-        let (t1, tm2) = mktime_fields_isdst(&cur, -1)?;
-        start = t1;
-        cur = tm2;
+    }
+    let tm_year = if year < 0 {
+        (-1900i64).checked_sub(year)
+    } else {
+        year.checked_sub(1900)
+    };
+    let tm_year_ok = tm_year.is_some_and(|y| i32::try_from(y).is_ok());
+    if !tm_year_ok && pc.debug {
+        let line = format!("error: out-of-range year {}\n", year).into_bytes();
+        dbg_line(pc, &line);
+    }
+    let mon_ok = pc
+        .month
+        .checked_sub(1)
+        .is_some_and(|m| i32::try_from(m).is_ok());
+    let day_ok = i32::try_from(pc.day).is_ok();
+    if !(tm_year_ok && mon_ok && day_ok) {
+        if pc.debug {
+            dbg_fstr(pc, "error: year, month, or day overflow\n");
+        }
+        return None;
+    }
+    tm.tm_year = tm_year.unwrap() as i32;
+    tm.tm_mon = (pc.month - 1) as i32;
+    tm.tm_mday = pc.day as i32;
+
+    // Time fields.
+    if pc.times_seen != 0 || (pc.rels_seen != 0 && pc.dates_seen == 0 && pc.days_seen == 0) {
+        let h = match to_hour(pc.hour, pc.meridian) {
+            Some(v) => v,
+            None => {
+                let mrd: &[u8] = if pc.meridian == MERAM {
+                    b"am"
+                } else if pc.meridian == MERPM {
+                    b"pm"
+                } else {
+                    b""
+                };
+                if pc.debug {
+                    let mut line = format!("error: invalid hour {}", pc.hour).into_bytes();
+                    line.extend_from_slice(mrd);
+                    line.push(b'\n');
+                    dbg_line(pc, &line);
+                }
+                return None;
+            }
+        };
+        tm.tm_hour = h;
+        tm.tm_min = pc.minutes as i32;
+        tm.tm_sec = pc.sec as i32;
+        if pc.debug {
+            let s = debug_strftime(
+                i64::from(tm.tm_hour),
+                i64::from(tm.tm_min),
+                i64::from(tm.tm_sec),
+            );
+            let mut line = if pc.times_seen != 0 {
+                b"using specified time as starting value: '".to_vec()
+            } else {
+                b"using current time as starting value: '".to_vec()
+            };
+            line.extend_from_slice(&s);
+            line.extend_from_slice(b"'\n");
+            dbg_line(pc, &line);
+        }
+    } else {
+        tm.tm_hour = 0;
+        tm.tm_min = 0;
+        tm.tm_sec = 0;
+        pc.nsec = 0;
+        if pc.debug {
+            dbg_fstr(pc, "warning: using midnight as starting time: 00:00:00\n");
+        }
+    }
+
+    // tm_isdst: -1 when any of dates/days/times seen, else base's;
+    // local_zone overrides.
+    if (pc.dates_seen | pc.days_seen | pc.times_seen) != 0 {
+        tm.tm_isdst = -1;
+    } else {
+        tm.tm_isdst = pc.base_isdst;
+    }
+    if pc.local_zones_seen != 0 {
+        tm.tm_isdst = pc.local_isdst;
+    }
+
+    let tm0 = tm_clone(&tm);
+    tm.tm_wday = -1;
+
+    let mut start = mktime_z(&mut tm);
+
+    if !mktime_ok_z(&tm0, &tm) {
+        let mut repaired = false;
+        let time_zone_seen = pc.zones_seen != 0;
+        if time_zone_seen {
+            // Guard against falsely reporting errors near the
+            // time_t boundaries: retry under TZ="XXX±off".
+            let mut tz2 = b"XXX".to_vec();
+            tz2.extend_from_slice(&time_zone_str(pc.time_zone));
+            let saved = get_env_tz();
+            set_env_tz(Some(&tz2));
+            let mut tm_r = tm_clone(&tm0);
+            tm_r.tm_wday = -1;
+            start = mktime_z(&mut tm_r);
+            repaired = mktime_ok_z(&tm0, &tm_r);
+            set_env_tz(saved.as_deref());
+            if repaired {
+                tm = tm_r;
+            }
+        }
+        if !repaired {
+            debug_mktime_not_ok(pc, &tm0, &tm, time_zone_seen);
+            return None;
+        }
+    }
+
+    // Weekday adjustment (days_seen && !dates_seen).
+    if pc.days_seen != 0 && pc.dates_seen == 0 {
+        tm.tm_yday = -1;
+        let wday = i64::from(tm.tm_wday);
+        let day_ordinal = pc.day_ordinal - i64::from(0 < pc.day_ordinal && wday != pc.day_number);
+        let incr = day_ordinal
+            .checked_mul(7)
+            .and_then(|d| d.checked_add((pc.day_number - wday + 7).rem_euclid(7)))
+            .and_then(|d| i32::try_from(d).ok())
+            .and_then(|d| tm.tm_mday.checked_add(d));
+        if let Some(mday) = incr {
+            tm.tm_mday = mday;
+            tm.tm_isdst = -1;
+            start = mktime_z(&mut tm);
+        }
+        if tm.tm_yday < 0 {
+            if pc.debug {
+                let days = str_days(pc);
+                let dt = debug_strfdatetime(Some(pc), &tm);
+                let mut line = b"error: day '".to_vec();
+                line.extend_from_slice(&days);
+                line.extend_from_slice(b"' (day ordinal=");
+                line.extend_from_slice(pc.day_ordinal.to_string().as_bytes());
+                line.extend_from_slice(b" number=");
+                line.extend_from_slice(pc.day_number.to_string().as_bytes());
+                line.extend_from_slice(b") resulted in an invalid date: '");
+                line.extend_from_slice(&dt);
+                line.extend_from_slice(b"'\n");
+                dbg_line(pc, &line);
+            }
+            return None;
+        }
+        if pc.debug {
+            let days = str_days(pc);
+            let dt = debug_strfdatetime(Some(pc), &tm);
+            let mut line = b"new start date: '".to_vec();
+            line.extend_from_slice(&days);
+            line.extend_from_slice(b"' is '");
+            line.extend_from_slice(&dt);
+            line.extend_from_slice(b"'\n");
+            dbg_line(pc, &line);
+        }
+    }
+
+    if pc.debug {
+        if pc.dates_seen == 0 && pc.days_seen == 0 {
+            let d = debug_strfdate(tm.tm_year, tm.tm_mon, tm.tm_mday);
+            let mut line = b"using current date as starting value: '".to_vec();
+            line.extend_from_slice(&d);
+            line.extend_from_slice(b"'\n");
+            dbg_line(pc, &line);
+        }
+        if pc.days_seen != 0 && pc.dates_seen != 0 {
+            let days = str_days(pc);
+            let mut line = b"warning: day (".to_vec();
+            line.extend_from_slice(&days);
+            line.extend_from_slice(b") ignored when explicit dates are given\n");
+            dbg_line(pc, &line);
+        }
+        let dt = debug_strfdatetime(Some(pc), &tm);
+        let mut line = b"starting date/time: '".to_vec();
+        line.extend_from_slice(&dt);
+        line.extend_from_slice(b"'\n");
+        dbg_line(pc, &line);
     }
 
     // Relative year/month/day.
     if pc.rel.year != 0 || pc.rel.month != 0 || pc.rel.day != 0 {
-        cur.year = cur.year.checked_add(i32v(pc.rel.year)?)?;
-        cur.mon = cur.mon.checked_add(i32v(pc.rel.month)?)?;
-        cur.mday = cur.mday.checked_add(i32v(pc.rel.day)?)?;
-        cur.hour = tm.hour;
-        cur.min = tm.min;
-        cur.sec = tm.sec;
-        let (t1, tm2) = mktime_fields_isdst(&cur, -1)?;
-        start = t1;
-        cur = tm2;
+        if pc.debug {
+            if (pc.rel.year != 0 || pc.rel.month != 0) && tm.tm_mday != 15 {
+                dbg_fstr(
+                    pc,
+                    "warning: when adding relative months/years, it is recommended to specify the 15th of the months\n",
+                );
+            }
+            if pc.rel.day != 0 && tm.tm_hour != 12 {
+                dbg_fstr(
+                    pc,
+                    "warning: when adding relative days, it is recommended to specify noon\n",
+                );
+            }
+        }
+        let year = i64::from(tm.tm_year)
+            .checked_add(pc.rel.year)
+            .and_then(|v| i32::try_from(v).ok());
+        let month = i64::from(tm.tm_mon)
+            .checked_add(pc.rel.month)
+            .and_then(|v| i32::try_from(v).ok());
+        let day = i64::from(tm.tm_mday)
+            .checked_add(pc.rel.day)
+            .and_then(|v| i32::try_from(v).ok());
+        let (year, month, day) = match (year, month, day) {
+            (Some(y), Some(m), Some(d)) => (y, m, d),
+            _ => {
+                if pc.debug {
+                    // gnulib: dbg_printf (_("error: %s:%d\n"),
+                    // __FILE__, __LINE__) — bison #line maps this to
+                    // parse-datetime.y line 2158.
+                    dbg_fstr(pc, "error: parse-datetime.y:2158\n");
+                }
+                return None;
+            }
+        };
+        tm.tm_year = year;
+        tm.tm_mon = month;
+        tm.tm_mday = day;
+        tm.tm_hour = tm0.tm_hour;
+        tm.tm_min = tm0.tm_min;
+        tm.tm_sec = tm0.tm_sec;
+        tm.tm_isdst = tm0.tm_isdst;
+        tm.tm_wday = -1;
+        start = mktime_z(&mut tm);
+        if tm.tm_wday < 0 {
+            if pc.debug {
+                let dt = debug_strfdatetime(Some(pc), &tm);
+                let mut line =
+                    b"error: adding relative date resulted in an invalid date: '".to_vec();
+                line.extend_from_slice(&dt);
+                line.extend_from_slice(b"'\n");
+                dbg_line(pc, &line);
+            }
+            return None;
+        }
+        if pc.debug {
+            let line = format!(
+                "after date adjustment ({:+} years, {:+} months, {:+} days),\n",
+                pc.rel.year, pc.rel.month, pc.rel.day
+            )
+            .into_bytes();
+            dbg_line(pc, &line);
+            let dt = debug_strfdatetime(Some(pc), &tm);
+            let mut line = b"    new date/time = '".to_vec();
+            line.extend_from_slice(&dt);
+            line.extend_from_slice(b"'\n");
+            dbg_line(pc, &line);
+
+            if tm0.tm_isdst != -1 && tm.tm_isdst != tm0.tm_isdst {
+                dbg_fstr(
+                    pc,
+                    "warning: daylight saving time changed after date adjustment\n",
+                );
+            }
+            if pc.rel.day == 0 && (tm.tm_mday != day || (pc.rel.month == 0 && tm.tm_mon != month)) {
+                dbg_fstr(
+                    pc,
+                    "warning: month/year adjustment resulted in shifted dates:\n",
+                );
+                let mut line = b"     adjusted Y M D: ".to_vec();
+                line.extend_from_slice(&tm_year_str(year));
+                line.extend_from_slice(format!(" {:02} {:02}\n", month + 1, day).as_bytes());
+                dbg_line(pc, &line);
+                let mut line = b"   normalized Y M D: ".to_vec();
+                line.extend_from_slice(&tm_year_str(tm.tm_year));
+                line.extend_from_slice(
+                    format!(" {:02} {:02}\n", tm.tm_mon + 1, tm.tm_mday).as_bytes(),
+                );
+                dbg_line(pc, &line);
+            }
+        }
     }
 
     // Zone adjustment.
     if pc.zones_seen != 0 {
-        let utcoff = timegm_fields(&cur) - start;
-        start = start.checked_sub(pc.time_zone.checked_sub(utcoff)?)?;
+        let utcoff = tm.tm_gmtoff;
+        match pc
+            .time_zone
+            .checked_sub(utcoff)
+            .and_then(|delta| start.checked_sub(delta))
+        {
+            Some(t1) => start = t1,
+            None => {
+                if pc.debug {
+                    let line = format!("error: timezone {} caused time_t overflow\n", pc.time_zone)
+                        .into_bytes();
+                    dbg_line(pc, &line);
+                }
+                return None;
+            }
+        }
     }
 
-    // Relative h/m/s/ns.
-    let sum_ns = start_ns + pc.rel.ns;
+    if pc.debug {
+        let dt = debug_strfdatetime(Some(pc), &tm);
+        let mut line = b"'".to_vec();
+        line.extend_from_slice(&dt);
+        line.extend_from_slice(b"' = ");
+        line.extend_from_slice(start.to_string().as_bytes());
+        line.extend_from_slice(b" epoch-seconds\n");
+        dbg_line(pc, &line);
+    }
+
+    // Relative hour/minute/second/nanosecond.
+    let sum_ns = match pc.nsec.checked_add(pc.rel.ns) {
+        Some(v) => v,
+        None => {
+            if pc.debug {
+                dbg_fstr(pc, "error: adding relative time caused an overflow\n");
+            }
+            return None;
+        }
+    };
     let normalized_ns = sum_ns.rem_euclid(BILLION);
     let d4 = (sum_ns - normalized_ns) / BILLION;
-    let d1 = pc.rel.hour.checked_mul(3600)?;
-    let t1 = start.checked_add(d1)?;
-    let d2 = pc.rel.minutes.checked_mul(60)?;
-    let t2 = t1.checked_add(d2)?;
-    let t3 = t2.checked_add(pc.rel.seconds)?;
-    let t4 = t3.checked_add(d4)?;
-
-    Some(Ts {
+    let t4 = pc
+        .rel
+        .hour
+        .checked_mul(3600)
+        .and_then(|d| start.checked_add(d))
+        .and_then(|t| {
+            pc.rel
+                .minutes
+                .checked_mul(60)
+                .and_then(|d| t.checked_add(d))
+        })
+        .and_then(|t| t.checked_add(pc.rel.seconds))
+        .and_then(|t| t.checked_add(d4));
+    let t4 = match t4 {
+        Some(v) => v,
+        None => {
+            if pc.debug {
+                dbg_fstr(pc, "error: adding relative time caused an overflow\n");
+            }
+            return None;
+        }
+    };
+    let result = Ts {
         sec: t4,
         nsec: normalized_ns,
-    })
+    };
+
+    if pc.debug && (pc.rel.hour | pc.rel.minutes | pc.rel.seconds | pc.rel.ns) != 0 {
+        let mut line = format!(
+            "after time adjustment ({:+} hours, {:+} minutes, {:+} seconds, {:+} ns),\n",
+            pc.rel.hour, pc.rel.minutes, pc.rel.seconds, pc.rel.ns
+        )
+        .into_bytes();
+        dbg_line(pc, &line);
+        line = format!("    new time = {} epoch-seconds\n", t4).into_bytes();
+        dbg_line(pc, &line);
+
+        // DST-change warning after time adjustment.
+        if tm.tm_isdst != -1 {
+            let t = t4 as libc::time_t;
+            let mut lmt = zero_tm();
+            // SAFETY: localtime_r fills lmt on success.
+            if !unsafe { libc::localtime_r(&t, &mut lmt) }.is_null() && tm.tm_isdst != lmt.tm_isdst
+            {
+                dbg_fstr(
+                    pc,
+                    "warning: daylight saving time changed after time adjustment\n",
+                );
+            }
+        }
+    }
+
+    Some(result)
 }
 
 /// to_hour port.
