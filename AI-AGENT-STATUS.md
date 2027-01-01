@@ -8,11 +8,11 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 
 - **Component:** SigmaOS-touch
 - **Description:** touch(1)-compatible filesystem operation
-- **Implementation:** Rust — 3 source file(s), ~332 LOC + 1 shell script(s), ~4 LOC
+- **Implementation:** Rust — 4 source file(s), ~4777 LOC + 1 shell script(s), ~4 LOC
 - **Language:** rust · **Maturity:** Implemented
 - **Tests:** `tests/` present · **CI workflows:** 1
-- **Last commit:** skills: add Debian/Mint parity, testing, and docs/security AI agent skills (2026-12-23)
-- **Working tree:** 1 uncommitted change(s)
+- **Last commit:** docs(wiki): add _Sidebar.md navigation generated from wiki pages (2027-01-01)
+- **Working tree:** 2 uncommitted change(s)
 
 ## Connection status
 
