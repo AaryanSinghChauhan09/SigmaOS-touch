@@ -1,6 +1,7 @@
 ## SigmaOS-touch
 
 - [Home](Home.md)
+- [Development-Plan](Development-Plan.md) — SigmaOS-touch — Development Plan
 - [touch_Wiki](touch_Wiki.md) — SigmaOS-touch Component Wiki
 
 ## Fleet
